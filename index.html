@@ -35,10 +35,13 @@ input{flex:1;min-width:220px;padding:14px;border-radius:12px;border:1px solid va
 <div><h2>🟡 Pending</h2><div id="pendingCol"></div></div>
 <div><h2>🟢 Done</h2><div id="doneCol"></div></div></section>
 <section class="panel"><h3>How it works</h3>
-<p class="sub">Voice (Web Speech API in this demo) → structured extraction: <code>table · need · urgency · owner · type</code> → live board with timers → spoken alert back. Urgent tasks unacknowledged for 2 minutes repeat. Out-of-stock stays flagged until it is back.</p>
-<p class="sub"><strong>Extension point:</strong> swap <code>extractTask()</code> for Whisper + LLM API (see README) — board, timers and alerts stay the same.</p>
+<p class="sub">Voice → AI transcription in any language → LLM extraction: <code>table · need · urgency · owner · type</code> → live board with timers → spoken alert back. Urgent tasks unacknowledged for 2 minutes repeat. Out-of-stock stays flagged until it is back.</p>
+<p class="sub"><strong>Two modes:</strong> with a free Gemini API key, speech is transcribed and understood by a real LLM (Tamil, Hindi, Tanglish, English — anything). Without a key it falls back to browser speech + keyword rules so the demo always works.</p>
 <button class="btn ghost" id="seedBtn">Load peak-hour demo</button> <button class="btn ghost" id="clearBtn">Clear board</button>
-<label><input type="checkbox" id="speakToggle" checked style="min-width:auto;flex:none"> Speak alerts</label></section>
+<label><input type="checkbox" id="speakToggle" checked style="min-width:auto;flex:none"> Speak alerts</label>
+<div class="row" style="margin-top:14px"><input id="apiKey" type="password" placeholder="Gemini API key (free) — enables Whisper-grade ears + real LLM brain, any language">
+<button class="btn ghost" id="keyBtn">Save key</button></div>
+<p class="sub" id="keyStatus">No key saved: demo runs on browser speech + keyword rules (English/Tanglish examples). Add a free key from aistudio.google.com and it switches to real AI: speak Tamil, Hindi, Tanglish, anything.</p></section>
 <footer class="sub">Demo by Ashwinkumar S · Final-year B.Tech CSE (Data Science), SRM IST · Human stays in control — never messages customers on its own.</footer>
 </main>
 <script>
@@ -65,9 +68,41 @@ function extractTask(raw){
   need=need.charAt(0).toUpperCase()+need.slice(1);
   return{table,need,urgency,owner,type,raw:text};
 }
+/* ---- Real AI mode: Gemini transcribes any language + LLM extraction ---- */
+const GEMINI_MODEL="gemini-2.0-flash";
+const getKey=()=>localStorage.getItem("rvd_gemini_key")||"";
+async function gemini(parts){
+  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(getKey())}`,
+    {method:"POST",headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({contents:[{parts}],generationConfig:{temperature:0.1,responseMimeType:"application/json"}})});
+  if(!r.ok)throw new Error("Gemini "+r.status);
+  const d=await r.json();
+  return JSON.parse(d.candidates[0].content.parts[0].text);
+}
+const EXTRACT_PROMPT=`You are the brain of a small-restaurant voice task system. Staff speak one sentence in any language or mix (Tamil, Tanglish, Hindi, English, etc).
+Return ONLY JSON: {"transcript":"what was said, in the original words","table":"Table N" or null,"need":"short clear task in English","urgency":"urgent" or "normal","owner":"Kitchen"|"Waiter"|"Cashier"|"Billing","type":"request"|"ready"|"bill"|"stock"|"back"}
+Rules: type stock = item finished/out of stock; back = item back in stock; ready = order ready to serve; bill = bill/payment request; else request. Owner: ready->Waiter, bill->Cashier, stock/back->Billing, else Kitchen. Urgency urgent if they sound rushed, say urgent/seekiram/jaldi, or a customer has waited long.`;
+async function aiExtractFromText(text){
+  const t=await gemini([{text:EXTRACT_PROMPT+"\nSentence: "+text}]);
+  return{...t,raw:t.transcript||text};
+}
+async function aiExtractFromAudio(blob){
+  const b64=await new Promise(res=>{const fr=new FileReader();
+    fr.onload=()=>res(fr.result.split(",")[1]);fr.readAsDataURL(blob);});
+  const t=await gemini([{text:EXTRACT_PROMPT+"\nTranscribe the audio first, then extract."},
+    {inline_data:{mime_type:blob.type.split(";")[0]||"audio/webm",data:b64}}]);
+  return{...t,raw:t.transcript||"(voice)"};
+}
 function speak(msg){ if(!document.getElementById("speakToggle").checked||!("speechSynthesis" in window))return;
   const u=new SpeechSynthesisUtterance(msg); speechSynthesis.cancel(); speechSynthesis.speak(u); }
-function addTask(raw){ if(!raw||!raw.trim())return; const t=extractTask(raw);
+async function addTask(raw){ if(!raw||!raw.trim())return;
+  let t;
+  if(getKey()){ transcript.textContent="🧠 Understanding…";
+    try{ t=await aiExtractFromText(raw); }
+    catch(e){ console.warn(e); t=extractTask(raw); transcript.textContent="AI unreachable, used rules. "; } }
+  else t=extractTask(raw);
+  insertTask(t,raw); }
+function insertTask(t,raw){
   if(t.type==="back"){const item=t.need.toLowerCase();
     tasks=tasks.filter(x=>!(x.type==="stock"&&item.includes(x.need.split(" ")[0].toLowerCase())));}
   tasks.unshift({id:nextId++,...t,status:t.urgency==="urgent"?"urgent":"pending",createdAt:Date.now(),acked:false,alertedAt:Date.now()});
@@ -98,14 +133,41 @@ function tick(){document.querySelectorAll(".age").forEach(el=>{const t=tasks.fin
     t.alertedAt=Date.now();save();speak("Reminder. "+(t.table||"")+" "+t.need+". Still urgent.");}}
 setInterval(tick,1000);
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let recorder=null,chunks=[],recording=false;
+async function toggleRecord(){
+  if(recording){recorder.stop();return;}
+  try{const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    recorder=new MediaRecorder(stream);chunks=[];
+    recorder.ondataavailable=e=>chunks.push(e.data);
+    recorder.onstop=async()=>{recording=false;micBtn.classList.remove("listening");micBtn.innerHTML="🎙️<br>SPEAK";
+      stream.getTracks().forEach(tr=>tr.stop());
+      transcript.textContent="🧠 Listening back + understanding…";
+      try{const t=await aiExtractFromAudio(new Blob(chunks,{type:recorder.mimeType}));
+        insertTask(t,t.raw);}
+      catch(e){console.warn(e);transcript.textContent="AI could not process that. Check key / connection, or type it.";}};
+    recorder.start();recording=true;
+    micBtn.classList.add("listening");micBtn.innerHTML="⏹<br>STOP";
+    transcript.textContent="🎙️ Speak any language… tap STOP when done.";
+  }catch(e){transcript.textContent="Mic blocked. Allow microphone access, or type / tap an example.";}
+}
 if(SR){const rec=new SR();rec.lang="en-IN";rec.interimResults=true;let listening=false;
   rec.onresult=e=>{const txt=[...e.results].map(r=>r[0].transcript).join("");
     transcript.textContent="🎙️ "+txt;if(e.results[e.results.length-1].isFinal)addTask(txt);};
   rec.onend=()=>{listening=false;micBtn.classList.remove("listening");micBtn.innerHTML="🎙️<br>SPEAK";};
   rec.onerror=e=>{transcript.textContent="Mic error ("+e.error+"). Type or tap an example.";};
-  micBtn.onclick=()=>{if(listening){rec.stop();return;}listening=true;
+  micBtn.onclick=()=>{ if(getKey())return toggleRecord();
+    if(listening){rec.stop();return;}listening=true;
     micBtn.classList.add("listening");micBtn.innerHTML="⏹<br>STOP";try{rec.start();}catch(_){}};
-}else micBtn.onclick=()=>{transcript.textContent="Voice needs Chrome/Edge. Type or tap an example — board works the same.";};
+}else micBtn.onclick=()=>{ if(getKey())return toggleRecord();
+  transcript.textContent="Voice needs Chrome/Edge, or add an API key. Type or tap an example — board works the same.";};
+/* API key save/status */
+function refreshKeyStatus(){ keyStatus.textContent=getKey()
+  ? "✓ Real AI mode ON — speak any language. Key is stored only in this browser."
+  : "No key saved: demo runs on browser speech + keyword rules. Add a free key from aistudio.google.com for real AI in any language."; }
+keyBtn.onclick=()=>{const v=apiKey.value.trim();
+  if(v)localStorage.setItem("rvd_gemini_key",v);else localStorage.removeItem("rvd_gemini_key");
+  apiKey.value="";refreshKeyStatus();};
+refreshKeyStatus();
 addBtn.onclick=()=>{addTask(textInput.value);textInput.value="";textInput.focus();};
 textInput.addEventListener("keydown",e=>{if(e.key==="Enter")addBtn.click();});
 EXAMPLES.forEach(ex=>{const b=document.createElement("button");b.className="chip";b.textContent=ex;
